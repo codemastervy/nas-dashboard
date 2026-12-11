@@ -1,0 +1,51 @@
+name: dependabot security auto-merge
+
+# Dependabot security fixes install themselves: once every check on the PR has
+# passed, a same-major update is merged and the site/app is redeployed.
+# Major version jumps are labelled needs-review and left for the owner.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  automerge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Merge once all checks pass on the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOY: ""
+        run: |
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,headRefOid,author,title --jq '.[0]')
+          [ -n "$pr" ] || { echo "no open PR"; exit 0; }
+          n=$(echo "$pr" | jq -r .number)
+          [ "$(echo "$pr" | jq -r .author.login)" = "app/dependabot" ] || { echo "not dependabot"; exit 0; }
+          [ "$(echo "$pr" | jq -r .headRefOid)" = "$SHA" ] || { echo "PR moved on since this run"; exit 0; }
+          # Every other check must be finished and green; a later run retries if some are still going.
+          bad=$(gh pr checks "$n" --json name,bucket --jq '[.[] | select(.bucket != "pass" and .bucket != "skipping")] | length' || echo 1)
+          [ "$bad" = "0" ] || { echo "checks not all green yet"; exit 0; }
+          title=$(echo "$pr" | jq -r .title)
+          from=$(echo "$title" | sed -n 's/.* from \([0-9][0-9]*\)\..* to .*/\1/p')
+          to=$(echo "$title" | sed -n 's/.* to \([0-9][0-9]*\)\..*/\1/p')
+          if [ -z "$from" ] || [ "$from" != "$to" ]; then
+            gh label create needs-review --color D93F0B --description "Needs a human review" --force
+            gh pr edit "$n" --add-label needs-review
+            echo "major or unknown update ($title): left for the owner"; exit 0
+          fi
+          gh pr merge "$n" --squash --match-head-commit "$SHA"
+          # A merge made with this token does not fire push workflows, so start the deploy here.
+          if [ -n "$DEPLOY" ]; then gh workflow run "$DEPLOY" --ref main; fi

@@ -6,6 +6,7 @@ import { ToastHost } from './components/Toast'
 import { Apps } from './pages/Apps'
 import { Dashboard } from './pages/Dashboard'
 import { Files } from './pages/Files'
+import { Trash } from './pages/Trash'
 import { Shares } from './pages/Shares'
 import { Users } from './pages/Users'
 import { Login } from './pages/Login'
@@ -15,6 +16,7 @@ type AuthState = 'checking' | 'in' | 'out'
 const NAV = [
   { to: '/', label: 'Dashboard', icon: 'gauge', end: true },
   { to: '/files', label: 'Files', icon: 'folder', end: false },
+  { to: '/trash', label: 'Trash', icon: 'trash', end: false },
   { to: '/shares', label: 'Shares', icon: 'share', end: false },
   { to: '/users', label: 'Users', icon: 'users', end: false },
   { to: '/apps', label: 'Apps', icon: 'apps', end: false },
@@ -115,6 +117,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<Dashboard onMenu={() => setMenuOpen(true)} />} />
             <Route path="/files/*" element={<Files onMenu={() => setMenuOpen(true)} />} />
+            <Route path="/trash" element={<Trash onMenu={() => setMenuOpen(true)} />} />
             <Route path="/shares" element={<Shares onMenu={() => setMenuOpen(true)} />} />
             <Route path="/users" element={<Users onMenu={() => setMenuOpen(true)} />} />
             <Route path="/apps" element={<Apps onMenu={() => setMenuOpen(true)} />} />

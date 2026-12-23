@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -39,6 +40,10 @@ def _validate(entry: Any, index: int) -> Optional[dict[str, str]]:
     if not name or not url:
         log.warning("apps.yml entry %d is missing name or url, skipping", index)
         return None
+    # The page renders this as a link in the dashboard's own origin.
+    if urlsplit(url).scheme.lower() in {"javascript", "data", "vbscript"}:
+        log.warning("apps.yml entry %d has an unsafe url, skipping", index)
+        return None
     return {"name": name, "url": url, "icon": icon}
 
 
@@ -49,6 +54,10 @@ def list_apps() -> dict[str, Any]:
 
     try:
         raw = yaml.safe_load(APPS_CONFIG.read_text())
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"apps": [], "exists": True,
+                "error": f"apps.yml could not be read: {exc}",
+                "config_path": str(APPS_CONFIG), "example": EXAMPLE}
     except yaml.YAMLError as exc:
         return {"apps": [], "exists": True,
                 "error": f"apps.yml is not valid YAML: {exc}",

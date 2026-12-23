@@ -21,14 +21,16 @@ down for every existing connection.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from ..config import SMB_SHARES_DIR, STORAGE_ROOT
+from ..config import SMB_SHARES_DIR
 from . import fs
 from .shellout import have, run
 from .smbusers import SMB_GROUP, user_exists
@@ -48,6 +50,10 @@ _HEADER = """\
 # ---------------------------------------------------------------------------
 
 """
+
+
+# One change at a time: each is "edit the registry, render it, reload Samba".
+_change_lock = threading.RLock()
 
 
 class ShareError(Exception):
@@ -89,8 +95,13 @@ def _reserved(name: str) -> bool:
 # --------------------------------------------------------------------------
 
 def _escape(value: str) -> str:
-    """smb.conf is line-oriented; a newline would inject a directive."""
-    return value.replace("\n", " ").replace("\r", " ").strip()
+    """smb.conf is line-oriented; a newline would inject a directive.
+
+    So would a backslash at the end of a line, which joins it to the next one:
+    a comment ending in one used to swallow the share's `path`.
+    """
+    clean = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in value)
+    return clean.strip().rstrip("\\").strip()
 
 
 def _render_share(share: dict[str, Any]) -> str:
@@ -117,10 +128,13 @@ def _render_share(share: dict[str, Any]) -> str:
             lines.append(f"   valid users = {' '.join(sorted(everyone))}")
         else:
             # A share with no members and no guest access is intentionally
-            # unreachable rather than accidentally world-readable.
-            lines.append(f"   valid users = @{SMB_GROUP}")
+            # unreachable. `@nasusers` here would mean the opposite: every SMB
+            # user on the machine. `nobody` has no SMB password, and
+            # `available` turns the share off outright.
+            lines.append("   valid users = nobody")
+            lines.append("   available = no")
 
-    if share.get("read_only"):
+    if share.get("read_only") or not (everyone or share.get("guest_ok")):
         lines.append("   read only = yes")
     else:
         # Base the share read-only and grant write per user. With no explicit
@@ -132,6 +146,8 @@ def _render_share(share: dict[str, Any]) -> str:
         else:
             lines.append("   read only = no")
 
+    # Whatever was deleted from a shared drive stays out of reach over SMB.
+    lines.append(f"   veto files = /{fs.TRASH_DIR}/")
     lines.append("   create mask = 0664")
     lines.append("   directory mask = 0775")
     lines.append("   force group = " + SMB_GROUP)
@@ -176,7 +192,6 @@ def apply_config(shares: Optional[list[dict[str, Any]]] = None) -> dict[str, Any
     shares = list_shares() if shares is None else shares
     SMB_SHARES_DIR.mkdir(parents=True, exist_ok=True)
 
-    previous = GENERATED_CONF.read_text() if GENERATED_CONF.exists() else None
     rendered = render_config(shares)
 
     staging = GENERATED_CONF.with_suffix(".conf.staging")
@@ -197,12 +212,14 @@ def apply_config(shares: Optional[list[dict[str, Any]]] = None) -> dict[str, Any
 
     staging.replace(GENERATED_CONF)
 
+    # testparm has already accepted this file. A reload that fails now means
+    # smbd is not running or not answering, and it will read the new file when
+    # it starts. Putting the old file back would be wrong: after an unshare it
+    # would export a folder the dashboard says is private.
     reload_result = reload_samba()
-    if not reload_result["ok"] and previous is not None:
-        GENERATED_CONF.write_text(previous)
-        reload_samba()
-        raise ShareError(f"Samba refused the new config, rolled back: "
-                         f"{reload_result['detail']}", 500)
+    if not reload_result["ok"]:
+        log.warning("Samba did not confirm the reload: %s",
+                    reload_result["detail"])
 
     return {"applied": True, "shares": len(shares), "reload": reload_result}
 
@@ -224,12 +241,113 @@ def reload_samba() -> dict[str, Any]:
 # Mutations
 # --------------------------------------------------------------------------
 
+def _change(mutate) -> None:
+    """Edit the registry and apply it, or leave both as they were."""
+    with _change_lock:
+        before = shares_store.read()
+        shares_store.update(mutate)
+        try:
+            apply_config()
+        except Exception:
+            shares_store.write(before)
+            raise
+
+
+def _close_sessions(name: str) -> None:
+    """Disconnect whoever is using a share right now.
+
+    Samba checks who may use a share when they connect and not again, so
+    without this a person who was just removed keeps their access until they
+    happen to disconnect. Everyone still allowed reconnects by themselves.
+    """
+    if have("smbcontrol"):
+        run(["smbcontrol", "smbd", "close-share", name], timeout=15)
+
+
+def _access(share: dict[str, Any]) -> dict[str, int]:
+    """How much each user may do: 1 read, 2 write. "" stands for guests."""
+    read_only = share.get("read_only")
+    out = {m["username"]: 1 if read_only or m.get("access") == "ro" else 2
+           for m in share.get("members") or []}
+    if share.get("guest_ok"):
+        out[""] = 1 if read_only or share.get("members") else 2
+    return out
+
+
+def _reduced(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    now = _access(after)
+    return any(now.get(who, 0) < level for who, level in _access(before).items())
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def paths_moved(moves: list[tuple[str, str]]) -> list[str]:
+    """Keep shares pointing at folders that were renamed or moved.
+
+    Otherwise the share breaks, and worse, starts exporting whatever is next
+    given the old name.
+    """
+    changed: list[str] = []
+
+    def mutate(data):
+        for share in data.get("shares", []):
+            for old, new in moves:
+                if not _within(share["path"], old):
+                    continue
+                path = new + share["path"][len(old):]
+                try:
+                    share["real_path"] = _safe_real_path(fs.resolve(path).real)
+                except (fs.FsError, ShareError) as exc:
+                    log.warning("share %s could not follow its folder: %s",
+                                share["name"], exc)
+                    continue
+                share["path"] = path
+                changed.append(share["name"])
+                break
+
+    with _change_lock:
+        if any(_within(s["path"], old) for s in list_shares()
+               for old, _ in moves):
+            _change(mutate)
+    return changed
+
+
+def paths_deleted(paths: list[str]) -> list[str]:
+    """Stop sharing folders that no longer exist."""
+    with _change_lock:
+        gone = [s for s in list_shares()
+                if any(_within(s["path"], p) for p in paths)]
+        for share in gone:
+            delete_share(share["id"])
+    return [s["name"] for s in gone]
+
+
+def _safe_real_path(real: Path) -> str:
+    """The path as smb.conf can carry it, or a refusal.
+
+    smb.conf is line-oriented, expands %-macros in `path` and joins lines that
+    end in a backslash. A folder named with a newline could smuggle in a
+    directive (`root preexec`, say), so such a path is refused, not escaped.
+    """
+    path = str(real)
+    if (any(ord(c) < 32 or ord(c) == 127 for c in path)
+            or "%" in path or path.endswith("\\")):
+        raise ShareError("this folder's path contains characters that cannot "
+                         "be shared safely (control characters, '%' or a "
+                         "backslash at the end); rename it first", 400)
+    return path
+
+
 def create_share(virtual_path: str, name: str, members: list[dict[str, Any]],
                  read_only: bool = False, guest_ok: bool = False,
                  comment: str = "") -> dict[str, Any]:
     node = fs.resolve(virtual_path)
     if not node.real.is_dir():
         raise ShareError("only a folder can be shared", 400)
+    if fs.TRASH_DIR in node.real.parts:
+        raise ShareError("the trash cannot be shared", 400)
 
     name = name.strip()
     if _reserved(name):
@@ -242,14 +360,7 @@ def create_share(virtual_path: str, name: str, members: list[dict[str, Any]],
             raise ShareError(f"no such user: {member['username']}", 400)
 
     # The container's path is what smbd will open, since smbd runs here.
-    real_path = str(node.real)
-    # smb.conf is line-oriented and expands %-macros in `path`. A folder named
-    # with a newline could smuggle in a directive (`root preexec`, say), so
-    # such a path is refused rather than escaped.
-    if any(ord(c) < 32 or ord(c) == 127 for c in real_path) or "%" in real_path:
-        raise ShareError("this folder's path contains characters that cannot "
-                         "be shared safely (control characters or '%'); "
-                         "rename it first", 400)
+    real_path = _safe_real_path(node.real)
     if any(s["real_path"] == real_path for s in list_shares()):
         raise ShareError("that folder is already shared", 409)
 
@@ -271,17 +382,7 @@ def create_share(virtual_path: str, name: str, members: list[dict[str, Any]],
     def mutate(data):
         data.setdefault("shares", []).append(share)
 
-    shares_store.update(mutate)
-
-    try:
-        apply_config()
-    except ShareError:
-        # Do not leave a registry entry describing a share Samba never got.
-        def rollback(data):
-            data["shares"] = [s for s in data.get("shares", [])
-                              if s["id"] != share["id"]]
-        shares_store.update(rollback)
-        raise
+    _change(mutate)
 
     log.info("shared %s as [%s]", node.virtual, name)
     return share
@@ -338,9 +439,11 @@ def update_share(share_id: str, members: Optional[list[dict[str, Any]]] = None,
             if comment is not None:
                 entry["comment"] = comment.strip()
 
-    shares_store.update(mutate)
-    apply_config()
-    return get_share(share_id) or {}
+    _change(mutate)
+    updated = get_share(share_id) or {}
+    if _reduced(share, updated):
+        _close_sessions(share["name"])
+    return updated
 
 
 def delete_share(share_id: str) -> dict[str, Any]:
@@ -358,13 +461,11 @@ def delete_share(share_id: str) -> dict[str, Any]:
         data["shares"] = [s for s in data.get("shares", [])
                           if s["id"] != share_id]
 
-    shares_store.update(mutate)
-    apply_config()
+    _change(mutate)
 
     # Close any session still attached to the removed share, so "unshared"
     # means disconnected now and not merely "disconnected next time".
-    if have("smbcontrol"):
-        run(["smbcontrol", "smbd", "close-share", share["name"]], timeout=15)
+    _close_sessions(share["name"])
 
     log.info("unshared [%s] (%s)", share["name"], share["path"])
     return {"removed": share["name"], "path": share["path"]}
@@ -404,3 +505,36 @@ def status() -> dict[str, Any]:
         "active_shares": sorted(active_names),
         "config_file": str(GENERATED_CONF),
     }
+
+
+def sessions() -> dict[str, Any]:
+    """Who is connected right now, and to which share."""
+    if not have("smbstatus"):
+        return {"available": False, "connections": []}
+    res = run(["smbstatus", "--json"], timeout=15)
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return {"available": False, "connections": []}
+    people = data.get("sessions") or {}
+    files = data.get("open_files") or {}
+    out = []
+    for tcon in (data.get("tcons") or {}).values():
+        if tcon.get("service") == "IPC$":
+            continue
+        person = people.get(str(tcon.get("session_id")), {})
+        share = next((s for s in list_shares()
+                      if s["name"].lower() == str(tcon.get("service")).lower()),
+                     None)
+        root = share["real_path"] if share else None
+        out.append({
+            "share": tcon.get("service"),
+            "username": person.get("username") or "guest",
+            "machine": tcon.get("machine") or person.get("remote_machine"),
+            "since": tcon.get("connected_at"),
+            "encrypted": (tcon.get("encryption") or {}).get("degree") == "full",
+            "open_files": sum(1 for f in files.values()
+                              if root and f.get("service_path") == root),
+        })
+    return {"available": True, "connections":
+            sorted(out, key=lambda c: (c["share"] or "", c["username"]))}

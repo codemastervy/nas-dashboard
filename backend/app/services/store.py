@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import threading
-from pathlib import Path
 from typing import Any
 
 from ..config import DATA_DIR
@@ -51,6 +50,13 @@ class JsonStore:
                 json.dump(data, fh, indent=2, sort_keys=True)
                 fh.flush()
                 os.fsync(fh.fileno())
+            # settings.json holds the key that signs login cookies, and ./data
+            # is an ordinary folder on the host: anyone with an account there
+            # could read it and sign themselves in.
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             tmp.replace(self.path)
 
     def update(self, mutator) -> Any:

@@ -52,6 +52,7 @@ Files written from a Mac over SMB, visible immediately in the browser.
 - [Why sharing is opt-in](#why-sharing-is-opt-in)
 - [How SMB sharing works under the hood](#how-smb-sharing-works-under-the-hood)
 - [Connecting from your devices](#connecting-from-your-devices)
+- [Working with files](#working-with-files)
 - [Apps launcher](#apps-launcher)
 - [Backing up](#backing-up)
 - [Migrating from CasaOS](#migrating-from-casaos)
@@ -387,6 +388,24 @@ older phone SMB clients.
 
 ---
 
+## Working with files
+
+- **Trash.** Deleting moves an item to a hidden `.nasdash-trash` folder on the
+  same drive, so it is instant and can be undone from the **Trash** page. It
+  still takes up space until it is emptied or `TRASH_DAYS` have passed. Tick
+  "Skip the trash" to free the space straight away. This covers the dashboard
+  only: a file deleted over SMB is gone.
+- **Folders.** Drop files or folders onto the list to upload them, and download
+  a folder or a selection as one `.zip`.
+- **Shares follow their folder.** Rename or move a shared folder here and the
+  share keeps working. Delete it and it stops being shared.
+- **Keyboard.** <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>A</kbd> <kbd>C</kbd>
+  <kbd>X</kbd> <kbd>V</kbd>, <kbd>F2</kbd> to rename, <kbd>Delete</kbd>,
+  <kbd>Enter</kbd> to open, <kbd>Backspace</kbd> to go up. Shift-click selects a
+  range, and the arrow keys move between previews.
+
+---
+
 ## Apps launcher
 
 A **Homer**-style launcher page in the sidebar: a list or grid of links to
@@ -584,9 +603,10 @@ the deployment stays one container with no reverse proxy required.
 | `DATA_DIR` | `/data` | Persistent application state |
 | `HOST_PROC` | `/host/proc` | Host procfs bind mount |
 | `HOST_SYS` | `/host/sys` | Host sysfs bind mount |
+| `TRASH_DAYS` | `30` | Days a deleted item stays in the trash; `0` keeps it until you empty the trash |
 | `LOG_LEVEL` | `INFO` | Python log level |
 
-API documentation is served at `/api/docs`.
+API documentation is served at `/api/docs`, once you are signed in.
 
 ---
 
@@ -608,6 +628,11 @@ npm run dev        # http://localhost:5173
 
 Samba features need the container — `smbd` and friends are not in the dev
 environment.
+
+```bash
+cd backend  && pip install pytest httpx && python -m pytest tests -q
+cd frontend && npm test
+```
 
 ---
 

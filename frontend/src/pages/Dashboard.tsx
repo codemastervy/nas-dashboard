@@ -1,8 +1,9 @@
 import { Icon } from '../components/Icon'
 import { useEffect, useRef, useState } from 'react'
 import { TopBar } from '../App'
-import { api, SmartReport, Stats } from '../lib/api'
+import { Alert, api, HistoryPoint, SmartReport, Stats } from '../lib/api'
 import { bytes, duration, rate, when } from '../lib/format'
+import { History } from '../components/History'
 import { useToast } from '../components/Toast'
 
 export function Dashboard({ onMenu }: { onMenu: () => void }) {
@@ -32,6 +33,23 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
     return () => { es.close(); source.current = null }
   }, [])
 
+  const [history, setHistory] = useState<HistoryPoint[]>([])
+  const [alerts, setAlerts] = useState<Alert[]>([])
+  useEffect(() => {
+    const refresh = () => {
+      if (document.hidden) return
+      api.history().then((r) => setHistory(r.points)).catch(() => {})
+      api.alerts().then((r) => setAlerts(r.alerts)).catch(() => {})
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 60_000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [smart])
+
   useEffect(() => { api.smart().then(setSmart).catch(() => {}) }, [])
 
   async function rescan() {
@@ -53,6 +71,9 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
   }
 
   const { cpu, memory, network, storage, gpu, host } = stats
+  const hours = history.length > 1
+    ? (history[history.length - 1].t - history[0].t) / 3600 : 0
+  const span = hours >= 1.5 ? `${Math.round(hours)} hours` : `${Math.max(1, Math.round(hours * 60))} minutes`
   const physical = network.interfaces.filter((n) => n.kind !== 'virtual')
 
   return (
@@ -64,6 +85,11 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
       </TopBar>
 
       <div className="content">
+        {alerts.map((a) => (
+          <div key={a.text} className={`notice ${a.level}`} role="alert">
+            <Icon name="warning" size={14} /> {a.text}
+          </div>
+        ))}
         {!host.host_proc_bound && (
           <div className="notice warn">
             <strong>Showing container statistics, not host statistics.</strong>{' '}
@@ -105,6 +131,8 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
                 ))}
               </div>
             )}
+            <History values={history.map((p) => p.cpu)} max={100}
+                     label={`CPU use over the last ${span}`} />
             <div className="metric-sub" style={{ marginTop: 10 }}>
               Load {cpu.load_avg.map((l) => l.toFixed(2)).join('  ')}
             </div>
@@ -120,6 +148,8 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
             <div className={`bar ${memory.percent > 90 ? 'danger' : memory.percent > 75 ? 'warn' : ''}`}>
               <span style={{ width: `${memory.percent}%` }} />
             </div>
+            <History values={history.map((p) => p.memory)} max={100}
+                     label={`Memory use over the last ${span}`} />
             {memory.swap.total > 0 && (
               <>
                 <div className="metric-sub" style={{ marginTop: 12 }}>
@@ -173,6 +203,10 @@ export function Dashboard({ onMenu }: { onMenu: () => void }) {
               <span className="badge">{physical.length} interface{physical.length === 1 ? '' : 's'}</span>
             </div>
             {physical.length === 0 && <div className="metric-sub">No physical interfaces visible.</div>}
+            {physical.length > 0 && (
+              <History values={history.map((p) => p.rx === null || p.tx === null ? null : p.rx + p.tx)}
+                       label={`Network traffic over the last ${span}`} />
+            )}
             <div className="stack">
               {physical.map((nic) => (
                 <div key={nic.name}>

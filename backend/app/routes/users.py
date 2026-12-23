@@ -66,7 +66,14 @@ async def delete_user(username: str) -> dict:
         members = [m for m in share.get("members", [])
                    if m["username"] != username]
         if len(members) != len(share.get("members", [])):
-            await asyncio.to_thread(samba.update_share, share["id"], members)
+            try:
+                await asyncio.to_thread(samba.update_share, share["id"], members)
+            except samba.ShareError as exc:
+                raise HTTPException(
+                    status_code=exc.status,
+                    detail=f"{username} was deleted, but the share "
+                           f"'{share['name']}' could not be updated: "
+                           f"{exc.message}")
             changed.append(share["name"])
 
     return {"deleted": username, "removed_from_shares": changed}

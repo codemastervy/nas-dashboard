@@ -19,7 +19,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from ..config import DATA_DIR, ENABLE_SMART
 from .shellout import have, run
@@ -74,7 +74,8 @@ def capability() -> dict[str, Any]:
                       "them under `devices:` in docker-compose.yml",
         }
 
-    probe = run(["smartctl", "-i", "-j", devices[0]], timeout=15,
+    # -n standby: this runs on every page load and must not spin a disk up.
+    probe = run(["smartctl", "-n", "standby", "-i", "-j", devices[0]], timeout=15,
                 ok_codes=tuple(range(0, 256)))
     if "Permission denied" in probe.output or probe.code == 127:
         return {
@@ -185,14 +186,21 @@ def scan_device(device: str) -> dict[str, Any]:
     return parsed
 
 
-def scan_all(persist: bool = True) -> list[dict[str, Any]]:
-    results = [scan_device(dev) for dev in list_devices()]
-    if persist and results:
+def scan(devices: list[str]) -> list[dict[str, Any]]:
+    """Read these drives now and remember the result."""
+    results = [scan_device(dev) for dev in devices]
+    if results:
         cache = _load_cache()
         for entry in results:
             cache[entry["device"]] = entry
         _save_cache(cache)
     return results
+
+
+def cached_drives() -> list[dict[str, Any]]:
+    """The last results for the drives that are still here. Wakes nothing."""
+    cache = _load_cache()
+    return [cache[d] for d in list_devices() if isinstance(cache.get(d), dict)]
 
 
 def cached_report() -> dict[str, Any]:
@@ -202,6 +210,9 @@ def cached_report() -> dict[str, Any]:
     drives = [cache[key] for key in sorted(cache)]
 
     if cap["available"]:
+        # A drive that was taken out should not stay "healthy" for ever.
+        present = set(list_devices())
+        drives = [d for d in drives if d.get("device") in present]
         # Include devices we can see but have never scanned, so they are not
         # silently missing from the list.
         known = {d.get("device") for d in drives}

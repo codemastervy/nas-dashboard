@@ -12,11 +12,14 @@ filesystem access in this app goes through `resolve()`.
 from __future__ import annotations
 
 import errno
+import io
 import logging
 import os
 import shutil
 import stat
 import time
+import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Optional
@@ -24,6 +27,9 @@ from typing import Any, Iterator, Optional
 from ..config import STORAGE_ROOT
 
 log = logging.getLogger(__name__)
+
+
+TRASH_DIR = ".nasdash-trash"
 
 
 class FsError(Exception):
@@ -62,6 +68,24 @@ def volumes() -> list[dict[str, Any]]:
         entry["writable"] = os.access(child, os.W_OK)
         out.append(entry)
     return out
+
+
+def _showable(name: str) -> bool:
+    """Can this name be sent to a browser?
+
+    A disk that has been through Windows or an old Linux can hold names that
+    are not UTF-8. One of them used to make its whole folder fail to open.
+    """
+    try:
+        name.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def refuse_volume_root(node: Resolved, verb: str) -> None:
+    if node.real == (STORAGE_ROOT / node.volume).resolve():
+        raise FsError(f"refusing to {verb} a volume root", 403)
 
 
 def _normalise(virtual: str) -> PurePosixPath:
@@ -174,10 +198,16 @@ def listdir(virtual: str, show_hidden: bool = False) -> dict[str, Any]:
         raise FsError("not a directory", 400)
 
     entries = []
+    unreadable = 0
     try:
         with os.scandir(node.real) as it:
             for entry in it:
+                if entry.name == TRASH_DIR:
+                    continue
                 if not show_hidden and entry.name.startswith("."):
+                    continue
+                if not _showable(entry.name):
+                    unreadable += 1
                     continue
                 described = describe(Path(entry.path), node.virtual, entry.name)
                 if described:
@@ -192,6 +222,7 @@ def listdir(virtual: str, show_hidden: bool = False) -> dict[str, Any]:
         "volume": node.volume,
         "writable": os.access(node.real, os.W_OK),
         "entries": entries,
+        "unreadable_names": unreadable,
     }
 
 
@@ -218,6 +249,8 @@ def search(virtual: str, query: str, limit: int = 500,
         if time.monotonic() > deadline:
             truncated = True
             break
+        dirnames[:] = [d for d in dirnames if d != TRASH_DIR and _showable(d)]
+        filenames = [f for f in filenames if _showable(f)]
         if not show_hidden:
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             filenames = [f for f in filenames if not f.startswith(".")]
@@ -254,24 +287,59 @@ def mkdir(parent: str, name: str) -> dict[str, Any]:
         raise FsError("permission denied", 403)
     except OSError as exc:
         raise FsError(f"cannot create folder: {exc}", 500)
+    adopt(target.real)
     return describe(target.real, node.virtual, name) or {}
 
 
 def rename(virtual: str, new_name: str) -> dict[str, Any]:
     _reject_bad_name(new_name)
-    node = resolve(virtual)
+    # The entry itself: renaming a link must not rename what it points at.
+    node = resolve_entry(virtual)
+    refuse_volume_root(node, "rename")
     parent_virtual = str(PurePosixPath(node.virtual).parent)
-    target = resolve(str(PurePosixPath(parent_virtual) / new_name),
-                     must_exist=False)
-    if target.real.exists():
+    target = node.real.with_name(new_name)
+    if os.path.lexists(target) and not _same_entry(node.real, target):
         raise FsError("a file or folder with that name already exists", 409)
     try:
-        node.real.rename(target.real)
+        node.real.rename(target)
     except PermissionError:
         raise FsError("permission denied", 403)
     except OSError as exc:
         raise FsError(f"cannot rename: {exc}", 500)
-    return describe(target.real, parent_virtual, new_name) or {}
+    return describe(target, parent_virtual, new_name) or {}
+
+
+def _same_entry(a: Path, b: Path) -> bool:
+    """On a disk that ignores case, `Photo.JPG` and `photo.jpg` are one file."""
+    return a.name.lower() == b.name.lower() and os.path.samestat(a.lstat(), b.lstat())
+
+
+def adopt(path: Path) -> None:
+    """Give something new the group access of the folder it was put in.
+
+    This app runs as root, so what it creates belongs to root. Inside a shared
+    folder that would leave family members able to see a file uploaded from
+    the dashboard but not to change it. Sharing marks its folders setgid and
+    group-writable; only below such a folder does this do anything.
+    """
+    try:
+        parent = path.parent.stat()
+        if not (parent.st_mode & stat.S_ISGID and parent.st_mode & stat.S_IWGRP):
+            return
+        items = [path]
+        if path.is_dir() and not path.is_symlink():
+            for root, dirs, files in os.walk(path):
+                items += [Path(root) / name for name in dirs + files]
+        for item in items:
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            os.chown(item, -1, parent.st_gid)
+            extra = 0o2070 if stat.S_ISDIR(info.st_mode) else 0o060
+            os.chmod(item, stat.S_IMODE(info.st_mode) | extra)
+    except OSError as exc:
+        # exFAT and friends have no owners to set. The file is still fine.
+        log.info("could not adjust ownership of %s: %s", path, exc)
 
 
 def _reject_bad_name(name: str) -> None:
@@ -287,19 +355,23 @@ def _reject_bad_name(name: str) -> None:
         raise FsError("name is too long", 400)
 
 
-def unique_destination(directory: Path, name: str) -> Path:
-    """`report.pdf` -> `report 2.pdf` rather than overwriting."""
+def unique_destination(directory: Path, name: str, is_dir: bool = False) -> Path:
+    """`report.pdf` -> `report 2.pdf` rather than overwriting.
+
+    lexists, not exists: a link whose target is gone is still in the way.
+    """
     candidate = directory / name
-    if not candidate.exists():
-        return candidate
-    stem, dot, suffix = name.partition(".")
+    # A leading dot is not an extension, and neither is the dot in a folder
+    # called `v1.2`. Both halves of `.tar.gz` stay together.
+    lead = len(name) - len(name.lstrip("."))
+    stem, dot, suffix = name[lead:].partition(".")
     counter = 2
-    while True:
-        alt = f"{stem} {counter}{dot}{suffix}" if dot else f"{name} {counter}"
-        candidate = directory / alt
-        if not candidate.exists():
-            return candidate
+    while os.path.lexists(candidate):
+        candidate = directory / (
+            f"{name} {counter}" if is_dir or not dot
+            else f"{name[:lead]}{stem} {counter}.{suffix}")
         counter += 1
+    return candidate
 
 
 def transfer(sources: list[str], destination: str, move: bool,
@@ -312,29 +384,48 @@ def transfer(sources: list[str], destination: str, move: bool,
     done, failed = [], []
     for src_virtual in sources:
         try:
-            src = resolve(src_virtual)
-            # Moving a directory into itself or its own child would either
-            # fail obscurely or eat the tree; refuse it up front.
-            if src.real.is_dir() and dest.real.is_relative_to(src.real):
-                raise FsError("cannot move a folder into itself", 400)
+            src = resolve_entry(src_virtual)
+            verb = "move" if move else "copy"
+            # Moving a drive would copy it and then empty the original.
+            refuse_volume_root(src, verb)
+            is_dir = src.real.is_dir() and not src.real.is_symlink()
+            # Copying or moving a directory into itself or its own child would
+            # either never end or eat the tree; refuse it up front.
+            if is_dir and dest.real.is_relative_to(src.real):
+                raise FsError(f"cannot {verb} a folder into itself", 400)
 
-            target = (dest.real / src.real.name) if overwrite \
-                else unique_destination(dest.real, src.real.name)
+            target = dest.real / src.real.name
+            if move and target == src.real:
+                # Already where it should be.
+                done.append({"source": src_virtual, "name": target.name})
+                continue
+            if overwrite and os.path.lexists(target):
+                # The thing being replaced may be the source, or hold it.
+                # Removing it first would destroy both.
+                if src.real.is_relative_to(target):
+                    raise FsError("cannot replace an item with itself", 400)
+                _remove(target)
+            elif not overwrite:
+                target = unique_destination(dest.real, src.real.name, is_dir)
 
             if move:
-                if target.exists() and overwrite:
-                    _remove(target)
                 shutil.move(str(src.real), str(target))
+            elif is_dir:
+                shutil.copytree(src.real, target, symlinks=True)
+            elif src.real.is_symlink() or src.real.is_file():
+                shutil.copy2(src.real, target, follow_symlinks=False)
             else:
-                if src.real.is_dir():
-                    if target.exists() and overwrite:
-                        _remove(target)
-                    shutil.copytree(src.real, target, symlinks=True)
-                else:
-                    shutil.copy2(src.real, target)
+                raise FsError("only files and folders can be copied", 400)
+            adopt(target)
             done.append({"source": src_virtual, "name": target.name})
         except FsError as exc:
             failed.append({"source": src_virtual, "error": exc.message})
+        except shutil.Error as exc:
+            # copytree collects one entry per file that failed.
+            problems = exc.args[0] if exc.args else []
+            failed.append({"source": src_virtual, "error":
+                           f"{len(problems)} item(s) inside could not be copied"
+                           if isinstance(problems, list) else str(exc)})
         except OSError as exc:
             failed.append({"source": src_virtual,
                            "error": os.strerror(exc.errno) if exc.errno
@@ -350,14 +441,17 @@ def _remove(path: Path) -> None:
         path.unlink()
 
 
-def delete(paths: list[str]) -> dict[str, Any]:
+def delete(paths: list[str], discard=None) -> dict[str, Any]:
+    """Delete for good, or hand each item to `discard` (the trash)."""
     deleted, failed = [], []
     for virtual in paths:
         try:
             node = resolve_entry(virtual)
-            if node.real == (STORAGE_ROOT / node.volume).resolve():
-                raise FsError("refusing to delete a volume root", 403)
-            _remove(node.real)
+            refuse_volume_root(node, "delete")
+            if discard:
+                discard(virtual)
+            else:
+                _remove(node.real)
             deleted.append(virtual)
         except FsError as exc:
             failed.append({"path": virtual, "error": exc.message})
@@ -368,19 +462,40 @@ def delete(paths: list[str]) -> dict[str, Any]:
     return {"deleted": deleted, "failed": failed}
 
 
-def save_upload(parent: str, filename: str, stream, overwrite: bool = False
-                ) -> dict[str, Any]:
+def make_folders(parent: str, relative: str) -> str:
+    """Create `a/b/c` under `parent` where missing; used by folder upload."""
+    current = resolve(parent)
+    for segment in relative.split("/"):
+        if not segment:
+            continue
+        _reject_bad_name(segment)
+        target = resolve(f"{current.virtual}/{segment}", must_exist=False)
+        if not target.real.is_dir():
+            try:
+                target.real.mkdir(exist_ok=True)
+            except FileExistsError:
+                raise FsError(f"'{segment}' is a file, not a folder", 409)
+            except OSError as exc:
+                raise FsError(f"cannot create folder: {exc}", 500)
+            adopt(target.real)
+        current = target
+    return current.virtual
+
+
+def save_upload(parent: str, filename: str, stream, overwrite: bool = False,
+                relative: str = "") -> dict[str, Any]:
     """Stream an upload to disk without buffering it all in memory."""
     _reject_bad_name(filename)
-    node = resolve(parent)
+    node = resolve(make_folders(parent, relative))
     if not node.real.is_dir():
         raise FsError("upload target is not a directory", 400)
 
     target = (node.real / filename) if overwrite \
         else unique_destination(node.real, filename)
     # Write to a temp name and rename into place, so an interrupted upload
-    # never leaves a half-file that looks complete.
-    tmp = target.with_name(f".{target.name}.part")
+    # never leaves a half-file that looks complete. The random part keeps two
+    # uploads of the same name from writing into one file.
+    tmp = node.real / f".upload-{uuid.uuid4().hex}.part"
     written = 0
     try:
         with open(tmp, "wb") as fh:
@@ -390,7 +505,13 @@ def save_upload(parent: str, filename: str, stream, overwrite: bool = False
                     break
                 fh.write(chunk)
                 written += len(chunk)
+        if not overwrite:
+            # Somebody may have taken the name while this was uploading.
+            target = unique_destination(node.real, filename)
+        elif target.is_dir():
+            raise IsADirectoryError(errno.EISDIR, "a folder has that name")
         tmp.replace(target)
+        adopt(target)
     except OSError as exc:
         tmp.unlink(missing_ok=True)
         if exc.errno == errno.ENOSPC:
@@ -402,10 +523,140 @@ def save_upload(parent: str, filename: str, stream, overwrite: bool = False
             "size": written}
 
 
-def iter_file(path: Path, chunk_size: int = 1024 * 512) -> Iterator[bytes]:
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
+def normalise(virtual: str) -> str:
+    return str(_normalise(virtual))
+
+
+def read_span(path: Path, start: int, length: int) -> Iterator[bytes]:
+    """`length` bytes from `start`. Opened here, so a refusal is an error
+    page and not a download that stops at once."""
+    source = open(path, "rb")
+
+    def chunks() -> Iterator[bytes]:
+        left = length
+        with source:
+            source.seek(start)
+            while left > 0 and (chunk := source.read(min(left, 1024 * 512))):
+                left -= len(chunk)
+                yield chunk
+
+    return chunks()
+
+
+def regular_file(virtual: str) -> Resolved:
+    """A file that can be sent to a browser.
+
+    Opening a named pipe would hang the request for ever, so it has to be a
+    real file and not merely "not a folder".
+    """
+    node = resolve(virtual)
+    if node.real.is_dir():
+        raise FsError("cannot download a folder directly; use "
+                      "/api/files/zip", 400)
+    if not node.real.is_file():
+        raise FsError("that is not a regular file", 400)
+    return node
+
+
+def properties(virtual: str) -> dict[str, Any]:
+    """Size and contents of an item. Adding up a folder is time-limited."""
+    node = resolve(virtual)
+    info = node.real.stat()
+    is_dir = node.real.is_dir()
+    files = folders = 0
+    size = 0 if is_dir else info.st_size
+    partial = False
+    deadline = time.monotonic() + 20.0
+
+    def denied(_exc: OSError) -> None:
+        nonlocal partial
+        partial = True
+
+    if is_dir:
+        for root, dirnames, filenames in os.walk(node.real, onerror=denied):
+            if time.monotonic() > deadline:
+                partial = True
                 break
-            yield chunk
+            if TRASH_DIR in dirnames:
+                dirnames.remove(TRASH_DIR)
+            folders += len(dirnames)
+            for name in filenames:
+                files += 1
+                try:
+                    size += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    partial = True
+    return {"path": node.virtual, "name": node.real.name, "is_dir": is_dir,
+            "size": size, "files": files, "folders": folders,
+            "partial": partial, "modified": info.st_mtime,
+            "mode": stat.filemode(info.st_mode)}
+
+
+class _Sink(io.RawIOBase):
+    """A write-only, unseekable buffer that zipfile streams into."""
+
+    def __init__(self) -> None:
+        self._parts: list[bytes] = []
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:  # type: ignore[override]
+        self._parts.append(bytes(data))
+        return len(data)
+
+    def drain(self) -> bytes:
+        data = b"".join(self._parts)
+        self._parts.clear()
+        return data
+
+
+def zip_stream(paths: list[str]) -> Iterator[bytes]:
+    """Zip files and folders on the fly; nothing is stored on the way.
+
+    Stored, not compressed: most big things on a NAS do not compress, and
+    trying would only slow the download down. Links and special files are left
+    out, as is anything that cannot be read.
+    """
+    roots = [resolve(p) for p in paths]
+    sink = _Sink()
+    used: set[str] = set()
+
+    def add(archive: zipfile.ZipFile, real: Path, arcname: str
+            ) -> Iterator[bytes]:
+        try:
+            source = open(real, "rb")
+        except OSError as exc:
+            log.warning("left out of the zip: %s (%s)", real, exc)
+            return
+        with source:
+            when = time.localtime(os.fstat(source.fileno()).st_mtime)[:6]
+            # The zip format cannot express anything before 1980.
+            item = zipfile.ZipInfo(arcname, max(when, (1980, 1, 1, 0, 0, 0)))
+            with archive.open(item, "w", force_zip64=True) as out:
+                while chunk := source.read(1024 * 512):
+                    out.write(chunk)
+                    yield sink.drain()
+
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as archive:
+        for node in roots:
+            base, counter = node.real.name, 2
+            name = base
+            while name.lower() in used:
+                name, counter = f"{base} {counter}", counter + 1
+            used.add(name.lower())
+            if not node.real.is_dir():
+                yield from add(archive, node.real, name)
+                continue
+            for root, dirnames, filenames in os.walk(node.real):
+                dirnames[:] = sorted(d for d in dirnames
+                                     if d != TRASH_DIR and _showable(d))
+                rel = os.path.relpath(root, node.real)
+                folder = name if rel == "." else f"{name}/{rel}"
+                archive.writestr(zipfile.ZipInfo(folder + "/"), b"")
+                for filename in sorted(filter(_showable, filenames)):
+                    real = Path(root) / filename
+                    if real.is_file() and not real.is_symlink():
+                        yield from add(archive, real, f"{folder}/{filename}")
+                yield sink.drain()
+    yield sink.drain()

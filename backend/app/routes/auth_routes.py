@@ -47,6 +47,8 @@ async def login(req: LoginRequest, request: Request,
 
 
 @router.post("/logout")
-async def logout(response: Response) -> dict:
+async def logout(request: Request, response: Response) -> dict:
+    # Forgetting the cookie is not enough: a copy of it would still work.
+    auth.revoke_session(request.cookies.get(auth.COOKIE_NAME))
     auth.clear_session(response)
     return {"authenticated": False}

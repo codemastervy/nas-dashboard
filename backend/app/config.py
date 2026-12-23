@@ -48,6 +48,10 @@ SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", str(14 * 24 * 36
 SMB_GID = int(os.environ.get("SMB_GID", "2999"))
 SMB_UID_BASE = int(os.environ.get("SMB_UID_BASE", "3000"))
 
+# Deleted files wait in a trash folder on their own drive for this many days.
+# 0 keeps them until the trash is emptied by hand.
+TRASH_DAYS = int(os.environ.get("TRASH_DAYS", "30"))
+
 # Polling / sampling
 STATS_INTERVAL = float(os.environ.get("STATS_INTERVAL", "2.0"))
 

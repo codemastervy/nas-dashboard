@@ -5,32 +5,20 @@ import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 
 from ..auth import require_auth, session_valid, COOKIE_NAME, auth_required
 from ..config import STATS_INTERVAL
-from ..services import gpu, smart, stats
+from ..services import alerts, sampler, smart
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/system", tags=["system"])
 
 
-def snapshot() -> dict:
-    """One full reading of everything the dashboard shows."""
-    return {
-        "host": stats.host_info(),
-        "cpu": stats.cpu_stats(),
-        "memory": stats.memory_stats(),
-        "network": stats.network_stats(),
-        "storage": stats.storage_stats(),
-        "gpu": gpu.gpu_stats(),
-    }
-
-
 @router.get("/stats", dependencies=[Depends(require_auth)])
 async def get_stats() -> dict:
-    return await asyncio.to_thread(snapshot)
+    return await asyncio.to_thread(sampler.snapshot)
 
 
 @router.get("/stream")
@@ -46,20 +34,24 @@ async def stream_stats(request: Request):
         from fastapi import HTTPException
         raise HTTPException(status_code=401, detail="authentication required")
 
+    token = request.cookies.get(COOKIE_NAME)
+
     async def events():
-        # Prime psutil's CPU deltas so the first frame isn't a meaningless 0.
-        await asyncio.to_thread(stats.cpu_stats)
-        await asyncio.to_thread(stats.network_stats)
-        await asyncio.sleep(STATS_INTERVAL)
         while True:
             if await request.is_disconnected():
                 break
+            # Checked every time: signing out elsewhere, or the session
+            # running out, has to end a stream that is already open.
+            if auth_required() and not session_valid(token):
+                break
             try:
-                payload = await asyncio.to_thread(snapshot)
+                payload = await asyncio.to_thread(sampler.snapshot)
                 yield f"data: {json.dumps(payload)}\n\n"
-            except Exception as exc:  # noqa: BLE001 - one bad sample must not
-                log.exception("stats sample failed")            # kill the stream
-                yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+            except Exception:  # noqa: BLE001 - one bad sample must not end
+                # the stream. A comment line, because an event named "error"
+                # looks to the browser like a lost connection.
+                log.exception("stats sample failed")
+                yield ": sample failed\n\n"
             await asyncio.sleep(STATS_INTERVAL)
 
     return StreamingResponse(
@@ -80,14 +72,26 @@ async def get_smart() -> dict:
 
 @router.post("/smart/scan", dependencies=[Depends(require_auth)])
 async def run_smart_scan(device: str | None = None) -> dict:
-    cap = smart.capability()
+    cap = await asyncio.to_thread(smart.capability)
     if not cap["available"]:
         return {"available": False, "reason": cap["reason"], "drives": []}
+    devices = smart.list_devices()
     if device:
-        if device not in smart.list_devices():
+        if device not in devices:
             return {"available": True, "error": f"unknown device: {device}",
                     "drives": []}
-        result = await asyncio.to_thread(smart.scan_device, device)
-        return {"available": True, "drives": [result]}
-    drives = await asyncio.to_thread(smart.scan_all)
-    return {"available": True, "drives": drives}
+        devices = [device]
+    return {"available": True,
+            "drives": await asyncio.to_thread(smart.scan, devices)}
+
+
+@router.get("/history", dependencies=[Depends(require_auth)])
+async def get_history(hours: float = Query(24, gt=0, le=24)) -> dict:
+    return {"points": sampler.history(hours)}
+
+
+@router.get("/alerts", dependencies=[Depends(require_auth)])
+async def get_alerts() -> dict:
+    def collect() -> list[dict]:
+        return alerts.find(sampler.snapshot(), smart.cached_drives())
+    return {"alerts": await asyncio.to_thread(collect)}

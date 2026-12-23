@@ -24,6 +24,10 @@ def _read(path: Path) -> Optional[str]:
         return None
 
 
+def _first(*paths: Path) -> Optional[str]:
+    return next((value for value in map(_read, paths) if value), None)
+
+
 def _nvidia() -> list[dict[str, Any]]:
     """NVIDIA via nvidia-smi. Needs the NVIDIA container runtime to be wired in."""
     if not have("nvidia-smi"):
@@ -107,8 +111,14 @@ def _intel() -> list[dict[str, Any]]:
         vendor = _read(device / "vendor")
         if vendor != "0x8086":  # Intel PCI vendor id
             continue
-        cur = _read(device / "gt_cur_freq_mhz") or _read(device / "gt/gt0/rps_cur_freq_mhz")
-        maxf = _read(device / "gt_max_freq_mhz") or _read(device / "gt/gt0/rps_max_freq_mhz")
+        # i915 puts these on the card itself, not on the PCI device below it.
+        # The newer xe driver has them per tile.
+        cur = _first(card / "gt_cur_freq_mhz",
+                     card / "gt/gt0/rps_cur_freq_mhz",
+                     device / "tile0/gt0/freq0/cur_freq")
+        maxf = _first(card / "gt_max_freq_mhz",
+                      card / "gt/gt0/rps_max_freq_mhz",
+                      device / "tile0/gt0/freq0/max_freq")
 
         utilization = None
         if cur and maxf and cur.isdigit() and maxf.isdigit() and int(maxf) > 0:

@@ -43,6 +43,23 @@ class UserError(Exception):
         self.status = status
 
 
+def _unix_uid(username: str) -> Optional[int]:
+    res = run(["id", "-u", username], timeout=10)
+    text = res.stdout.strip()
+    return int(text) if res.ok and text.isdigit() else None
+
+
+def _is_system_account(username: str) -> bool:
+    """An account this app did not make: root, daemon, www-data and so on."""
+    uid = _unix_uid(username)
+    if uid is None:
+        return False
+    record = _metadata().get(username)
+    if uid == 0 or record is None:
+        return True
+    return uid < UID_BASE and uid != record.get("uid")
+
+
 def ensure_group() -> None:
     """Create the shared group with a fixed gid, so group ownership of files
     already written to disk stays valid across container rebuilds."""
@@ -57,10 +74,15 @@ def ensure_group() -> None:
 
 
 def _next_uid() -> int:
-    """Lowest free uid at or above UID_BASE, per the registry."""
-    used = {u.get("uid") for u in users_store.read().get("users", [])
+    """The next uid that has never been handed out.
+
+    Never reused after a user is deleted: the files they left on the disk are
+    still owned by the number, and would silently become the next person's.
+    """
+    data = users_store.read()
+    used = {u.get("uid") for u in data.get("users", [])
             if isinstance(u.get("uid"), int)}
-    uid = UID_BASE
+    uid = max([UID_BASE, data.get("next_uid", 0), *(u + 1 for u in used)])
     while uid in used or run(["getent", "passwd", str(uid)], timeout=10).ok:
         uid += 1
     return uid
@@ -173,6 +195,12 @@ def create_user(username: str, password: str, display_name: str = "") -> dict[st
         raise UserError(f"user '{username}' already exists", 409)
     if not password:
         raise UserError("a password is required", 400)
+    if _is_system_account(username):
+        # Samba maps an SMB user to the Unix account of the same name. An SMB
+        # user called root would be root on every shared disk, and removing it
+        # here would run `userdel root`.
+        raise UserError(f"'{username}' is a system account; choose another "
+                        f"name", 409)
 
     ensure_group()
 
@@ -204,6 +232,7 @@ def create_user(username: str, password: str, display_name: str = "") -> dict[st
         data.setdefault("users", [])
         data["users"] = [u for u in data["users"] if u["username"] != username]
         data["users"].append(record)
+        data["next_uid"] = max(data.get("next_uid", 0), uid + 1)
 
     users_store.update(mutate)
     log.info("created SMB user %s", username)
@@ -243,9 +272,18 @@ def delete_user(username: str) -> None:
     res = run(["smbpasswd", "-x", username], timeout=20)
     if not res.ok:
         raise UserError(f"could not remove Samba user: {res.output[:200]}", 500)
-    run(["userdel", username], timeout=20)
+    if _is_system_account(username):
+        log.warning("%s is a system account; only its SMB login was removed",
+                    username)
+    else:
+        # -f: an open SMB session must not leave the account behind.
+        run(["userdel", "-f", username], timeout=20)
 
     def mutate(data):
+        uids = [u["uid"] for u in data.get("users", [])
+                if isinstance(u.get("uid"), int)]
+        data["next_uid"] = max([data.get("next_uid", 0),
+                                *(uid + 1 for uid in uids)])
         data["users"] = [u for u in data.get("users", [])
                          if u["username"] != username]
 

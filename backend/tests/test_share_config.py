@@ -38,7 +38,8 @@ def test_share_with_no_members_is_not_world_readable():
     """An empty member list must not become an open share."""
     rendered = samba._render_share(share(members=[]))
     assert "guest ok = no" in rendered
-    assert "valid users = @nasusers" in rendered
+    assert "@nasusers" not in rendered
+    assert "available = no" in rendered
 
 
 def test_guest_share_is_explicit():

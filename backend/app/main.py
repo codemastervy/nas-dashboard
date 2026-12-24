@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from . import auth
 from .config import (ADMIN_PASSWORD, AUTH_ENABLED, DATA_DIR, HOST_PROC,
                      SMB_SHARES_DIR, STORAGE_ROOT)
+from .guard import Guard
 from .routes import apps as apps_routes
 from .routes import auth_routes, files, shares, system, users
 from .services import hostproc, samba, sampler, smbusers, trash
@@ -151,6 +152,10 @@ _SPA_CSP = "; ".join([
     "form-action 'self'",
     "frame-ancestors 'self'",
 ])
+
+
+# Added before security_headers, so that its refusals carry the headers too.
+app.add_middleware(Guard)
 
 
 @app.middleware("http")

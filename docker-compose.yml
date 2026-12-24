@@ -41,6 +41,9 @@ services:
       ENABLE_SMART: "true"
       ENABLE_GPU: "true"
 
+      # Days a deleted file waits in the trash. 0 = until you empty it.
+      TRASH_DAYS: "30"
+
       # NetBIOS discovery. Turn off if you always connect by IP or hostname.
       ENABLE_NMBD: "true"
 

@@ -62,8 +62,33 @@ export interface Entry {
 
 export interface Listing {
   path: string; volume: string; writable: boolean; entries: Entry[]
-  truncated?: boolean; query?: string
+  truncated?: boolean; query?: string; unreadable_names?: number
 }
+
+export interface Properties {
+  path: string; name: string; is_dir: boolean; size: number
+  files: number; folders: number; partial: boolean; modified: number; mode: string
+}
+
+export interface TrashItem {
+  id: string; volume: string; name: string; path: string
+  is_dir: boolean; size?: number; deleted_at: number; expires_at: number | null
+}
+
+export interface HistoryPoint {
+  t: number; cpu: number | null; memory: number | null
+  temperature: number | null; rx: number | null; tx: number | null
+}
+
+export interface Alert { level: 'warn' | 'danger'; text: string }
+
+export interface Connection {
+  share: string; username: string; machine: string | null
+  since: string | null; encrypted: boolean; open_files: number
+}
+
+/** Renaming, moving and deleting also update the shares they touch. */
+export interface ShareEffect { shares_changed: string[]; share_error?: string }
 
 export interface Nic {
   name: string; kind: 'ethernet' | 'wifi' | 'virtual'
@@ -142,6 +167,8 @@ export const api = {
   logout: () => post<{ authenticated: boolean }>('/api/auth/logout'),
 
   stats: () => get<Stats>('/api/system/stats'),
+  history: () => get<{ points: HistoryPoint[] }>('/api/system/history'),
+  alerts: () => get<{ alerts: Alert[] }>('/api/system/alerts'),
   smart: () => get<SmartReport>('/api/system/smart'),
   smartScan: (device?: string) =>
     post<{ available: boolean; drives: SmartDrive[]; reason?: string; error?: string }>(
@@ -153,13 +180,20 @@ export const api = {
   search: (path: string, q: string, showHidden = false) =>
     get<Listing>(`/api/files/search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}&show_hidden=${showHidden}`),
   mkdir: (parent: string, name: string) => post<Entry>('/api/files/mkdir', { parent, name }),
-  rename: (path: string, new_name: string) => post<Entry>('/api/files/rename', { path, new_name }),
+  rename: (path: string, new_name: string) => post<Entry & ShareEffect>('/api/files/rename', { path, new_name }),
   copy: (sources: string[], destination: string) =>
     post<{ copied: unknown[]; failed: Array<{ source: string; error: string }> }>('/api/files/copy', { sources, destination }),
   move: (sources: string[], destination: string) =>
-    post<{ moved: unknown[]; failed: Array<{ source: string; error: string }> }>('/api/files/move', { sources, destination }),
-  remove: (paths: string[]) =>
-    post<{ deleted: string[]; failed: Array<{ path: string; error: string }> }>('/api/files/delete', { paths }),
+    post<ShareEffect & { moved: unknown[]; failed: Array<{ source: string; error: string }> }>('/api/files/move', { sources, destination }),
+  remove: (paths: string[], permanent = false) =>
+    post<ShareEffect & { deleted: string[]; failed: Array<{ path: string; error: string }> }>('/api/files/delete', { paths, permanent }),
+  properties: (path: string) =>
+    get<Properties>(`/api/files/properties?path=${encodeURIComponent(path)}`),
+  trash: () => get<{ items: TrashItem[]; days: number }>('/api/files/trash'),
+  restore: ({ volume, id }: TrashItem) =>
+    post<{ path: string }>('/api/files/trash/restore', { volume, id }),
+  purge: ({ volume, id }: TrashItem) => post('/api/files/trash/purge', { volume, id }),
+  emptyTrash: () => post<{ purged: number }>('/api/files/trash/empty'),
   downloadUrl: (path: string, inline = false) =>
     `/api/files/download?path=${encodeURIComponent(path)}&inline=${inline}`,
 
@@ -171,6 +205,7 @@ export const api = {
   updateShare: (id: string, body: Partial<{ members: ShareMember[]; read_only: boolean; guest_ok: boolean; comment: string }>) =>
     patch<Share>(`/api/shares/${id}`, body),
   deleteShare: (id: string) => del<{ removed: string; path: string }>(`/api/shares/${id}`),
+  connections: () => get<{ available: boolean; connections: Connection[] }>('/api/shares/sessions'),
   shareConfig: () => get<{ path: string; content: string }>('/api/shares/config'),
 
   users: () => get<{ users: User[] }>('/api/users'),
@@ -182,15 +217,38 @@ export const api = {
     del<{ deleted: string; removed_from_shares: string[] }>(`/api/users/${encodeURIComponent(username)}`),
 }
 
+/**
+ * Download folders or several items as one .zip.
+ *
+ * A form post rather than fetch(): the browser then streams it to disk like
+ * any download, instead of holding the whole archive in memory.
+ */
+export function downloadZip(paths: string[]) {
+  const form = document.createElement('form')
+  form.method = 'post'
+  form.action = '/api/files/zip'
+  // An error reply would otherwise replace the app with a page of JSON.
+  form.target = '_blank'
+  for (const path of paths) {
+    const input = document.createElement('input')
+    input.type = 'hidden'; input.name = 'path'; input.value = path
+    form.append(input)
+  }
+  document.body.append(form)
+  form.submit()
+  form.remove()
+}
+
 /** Upload with real progress, which fetch() cannot report. */
 export function uploadFile(
-  path: string, file: File,
+  path: string, file: File, relative: string,
   onProgress: (fraction: number) => void,
   signal?: AbortSignal,
 ): Promise<{ name: string; path: string; size: number }> {
   return new Promise((resolve, reject) => {
     const form = new FormData()
     form.append('path', path)
+    form.append('relative', relative)
     form.append('file', file)
 
     const xhr = new XMLHttpRequest()
@@ -201,6 +259,7 @@ export function uploadFile(
       if (e.lengthComputable) onProgress(e.loaded / e.total)
     }
     xhr.onload = () => {
+      if (xhr.status === 401) window.dispatchEvent(new CustomEvent('nasdash:unauthenticated'))
       if (xhr.status >= 200 && xhr.status < 300) {
         try { resolve(JSON.parse(xhr.responseText)) }
         catch { reject(new ApiError(xhr.status, 'malformed server response')) }

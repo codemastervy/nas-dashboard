@@ -66,7 +66,7 @@ class ShareCreate(BaseModel):
     # Share-wide fallback when per-user access isn't wanted.
     read_only: bool = False
     guest_ok: bool = False
-    comment: str = ""
+    comment: str = Field(default="", max_length=256)
 
     @field_validator("name")
     @classmethod
@@ -75,8 +75,10 @@ class ShareCreate(BaseModel):
         if not v:
             raise ValueError("share name is required")
         # These break smb.conf section headers or confuse clients.
-        bad = set('[]"\'\\/:*?<>|\n\r\t')
-        if bad & set(v):
+        if v.startswith("-"):
+            raise ValueError("share name may not start with '-'")
+        bad = set('[]"\'\\/:*?<>|%')
+        if bad & set(v) or any(ord(c) < 32 or ord(c) == 127 for c in v):
             raise ValueError("share name contains an illegal character")
         return v
 
@@ -85,7 +87,7 @@ class ShareUpdate(BaseModel):
     members: Optional[list[ShareMember]] = None
     read_only: Optional[bool] = None
     guest_ok: Optional[bool] = None
-    comment: Optional[str] = None
+    comment: Optional[str] = Field(default=None, max_length=256)
 
 
 class PathRequest(BaseModel):
@@ -98,15 +100,22 @@ class RenameRequest(BaseModel):
 
 
 class TransferRequest(BaseModel):
-    sources: list[str]
+    sources: list[str] = Field(min_length=1, max_length=5000)
     destination: str
     overwrite: bool = False
 
 
 class DeleteRequest(BaseModel):
-    paths: list[str]
+    paths: list[str] = Field(min_length=1, max_length=5000)
+    # Skip the trash and free the space now.
+    permanent: bool = False
 
 
 class MkdirRequest(BaseModel):
     parent: str
     name: str
+
+
+class TrashItem(BaseModel):
+    volume: str
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")

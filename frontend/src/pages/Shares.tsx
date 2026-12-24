@@ -1,7 +1,7 @@
 import { Icon } from '../components/Icon'
 import { useCallback, useEffect, useState } from 'react'
 import { TopBar } from '../App'
-import { api, SambaStatus, Share } from '../lib/api'
+import { api, Connection, SambaStatus, Share } from '../lib/api'
 import { when } from '../lib/format'
 import { Modal } from '../components/Modal'
 import { ShareDialog } from '../components/ShareDialog'
@@ -13,6 +13,7 @@ export function Shares({ onMenu }: { onMenu: () => void }) {
   const [loading, setLoading] = useState(true)
   const [editing, setEditing] = useState<Share | null>(null)
   const [confirm, setConfirm] = useState<Share | null>(null)
+  const [connections, setConnections] = useState<Connection[]>([])
   const [config, setConfig] = useState<string | null>(null)
   const toast = useToast()
 
@@ -27,6 +28,15 @@ export function Shares({ onMenu }: { onMenu: () => void }) {
   }, [toast])
 
   useEffect(() => { void load() }, [load])
+
+  useEffect(() => {
+    const refresh = () => {
+      if (!document.hidden) api.connections().then((r) => setConnections(r.connections)).catch(() => {})
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 10_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   async function unshare(share: Share) {
     try {
@@ -145,6 +155,30 @@ export function Shares({ onMenu }: { onMenu: () => void }) {
               </tbody>
             </table>
           </div>
+        )}
+
+        {connections.length > 0 && (
+          <>
+            <div className="card-head" style={{ marginTop: 20 }}>
+              <span className="card-title">Connected now</span>
+            </div>
+            <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
+              <table className="table">
+                <thead><tr><th>Who</th><th>Share</th><th>From</th><th>Open files</th><th>Since</th></tr></thead>
+                <tbody>
+                  {connections.map((c, i) => (
+                    <tr key={i}>
+                      <td><strong>{c.username}</strong></td>
+                      <td>{c.share}</td>
+                      <td className="mono">{c.machine ?? '—'}</td>
+                      <td>{c.open_files}</td>
+                      <td className="hint">{c.since ? when(Date.parse(c.since) / 1000) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 

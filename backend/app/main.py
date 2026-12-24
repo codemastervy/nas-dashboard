@@ -5,11 +5,14 @@ a single container with no reverse proxy required.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -18,7 +21,7 @@ from .config import (ADMIN_PASSWORD, AUTH_ENABLED, DATA_DIR, HOST_PROC,
                      SMB_SHARES_DIR, STORAGE_ROOT)
 from .routes import apps as apps_routes
 from .routes import auth_routes, files, shares, system, users
-from .services import hostproc, samba, smbusers
+from .services import hostproc, samba, sampler, smbusers, trash
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -26,24 +29,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("nas-dashboard")
 
-app = FastAPI(
-    title="nas-dashboard",
-    description="Self-hosted NAS dashboard: file browser, on-demand SMB "
-                "sharing, and host system monitoring.",
-    version="1.0.0",
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
-)
-
-app.include_router(auth_routes.router)
-app.include_router(system.router)
-app.include_router(files.router)
-app.include_router(shares.router)
-app.include_router(users.router)
-app.include_router(apps_routes.router)
-
-
-@app.on_event("startup")
 async def startup() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     SMB_SHARES_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,6 +71,47 @@ async def startup() -> None:
         log.info("Samba config applied: %s share(s)", result["shares"])
     except Exception as exc:  # noqa: BLE001 - never block startup on this
         log.warning("could not apply Samba config at startup: %s", exc)
+
+
+async def _clear_old_trash() -> None:
+    while True:
+        try:
+            count = await asyncio.to_thread(trash.expire)
+            if count:
+                log.info("cleared %d old item(s) from the trash", count)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not clear old trash: %s", exc)
+        await asyncio.sleep(6 * 3600)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await startup()
+    jobs = [asyncio.create_task(sampler.record_forever()),
+            asyncio.create_task(_clear_old_trash())]
+    yield
+    for job in jobs:
+        job.cancel()
+
+
+app = FastAPI(
+    lifespan=lifespan,
+    title="nas-dashboard",
+    description="Self-hosted NAS dashboard: file browser, on-demand SMB "
+                "sharing, and host system monitoring.",
+    version="1.0.0",
+    # Both are served below, behind the login.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+
+app.include_router(auth_routes.router)
+app.include_router(system.router)
+app.include_router(files.router)
+app.include_router(shares.router)
+app.include_router(users.router)
+app.include_router(apps_routes.router)
 
 
 @app.middleware("http")
@@ -146,6 +172,19 @@ async def security_headers(request: Request, call_next):
     return response
 
 
+@app.get("/api/openapi.json", include_in_schema=False,
+         dependencies=[Depends(auth.require_auth)])
+async def openapi() -> dict:
+    return app.openapi()
+
+
+@app.get("/api/docs", include_in_schema=False,
+         dependencies=[Depends(auth.require_auth)])
+async def docs():
+    return get_swagger_ui_html(openapi_url="/api/openapi.json",
+                               title="nas-dashboard API")
+
+
 @app.get("/api/health")
 async def health() -> dict:
     return {
@@ -170,6 +209,8 @@ if (FRONTEND_DIR / "index.html").exists():
     async def spa(full_path: str):
         # Anything not an API route falls through to the SPA so client-side
         # routing survives a hard refresh on a deep link.
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="no such endpoint")
         candidate = (FRONTEND_DIR / full_path).resolve()
         if (full_path and candidate.is_file()
                 and candidate.is_relative_to(FRONTEND_DIR.resolve())):

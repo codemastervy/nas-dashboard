@@ -23,6 +23,11 @@ async def get_shares() -> dict:
             "status": await asyncio.to_thread(samba.status)}
 
 
+@router.get("/sessions")
+async def get_sessions() -> dict:
+    return await asyncio.to_thread(samba.sessions)
+
+
 @router.post("")
 async def create_share(req: ShareCreate) -> dict:
     try:

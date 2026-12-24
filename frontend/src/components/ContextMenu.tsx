@@ -64,7 +64,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
         <Fragmentish key={i} separator={item.separatorBefore && i > 0}>
           <button className={item.danger ? 'danger' : ''}
                   disabled={item.disabled}
-                  onClick={() => { item.onSelect(); onClose() }}>
+                  onClick={() => { onClose(); item.onSelect() }}>
             <span className="menu-icon">{item.icon && <Icon name={item.icon} size={15} />}</span>{item.label}
           </button>
         </Fragmentish>
@@ -80,6 +80,7 @@ function Fragmentish({ separator, children }: { separator?: boolean; children: R
 /** Wires up right-click and long-press to the same handler. */
 export function useLongPress(onTrigger: (x: number, y: number) => void) {
   const timer = useRef<number | undefined>(undefined)
+  const fired = useRef(false)
   const origin = useRef({ x: 0, y: 0 })
 
   const cancel = () => { window.clearTimeout(timer.current) }
@@ -92,14 +93,23 @@ export function useLongPress(onTrigger: (x: number, y: number) => void) {
     onTouchStart: (e: React.TouchEvent) => {
       const t = e.touches[0]
       origin.current = { x: t.clientX, y: t.clientY }
-      timer.current = window.setTimeout(() => onTrigger(t.clientX, t.clientY), 480)
+      const { clientX, clientY } = t
+      fired.current = false
+      timer.current = window.setTimeout(() => {
+        fired.current = true
+        onTrigger(clientX, clientY)
+      }, 480)
     },
     onTouchMove: (e: React.TouchEvent) => {
       const t = e.touches[0]
       // A scroll should not become a long-press.
       if (Math.hypot(t.clientX - origin.current.x, t.clientY - origin.current.y) > 10) cancel()
     },
-    onTouchEnd: cancel,
+    onTouchEnd: (e: React.TouchEvent) => {
+      cancel()
+      // Lifting the finger would otherwise count as a click and shut the menu.
+      if (fired.current) e.preventDefault()
+    },
     onTouchCancel: cancel,
   }
 }

@@ -422,3 +422,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--text-muted); font-weight: 650; font-size: 14px; line-height: 1;
 }
 .file-tile .glyph .monogram { margin: 0 auto; }
+
+/* ---------------------------------------------------------------- additions */
+.history { display: block; width: 100%; height: 34px; margin-top: 12px; }
+.history path {
+  fill: none; stroke: var(--accent); stroke-width: 1.5;
+  vector-effect: non-scaling-stroke; stroke-linejoin: round;
+}
+.content.dropping { outline: 2px dashed var(--accent); outline-offset: -8px; }

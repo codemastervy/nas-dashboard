@@ -1,4 +1,6 @@
 """Path containment -- the chokepoint that keeps the API inside its volumes."""
+import os
+
 import pytest
 
 from app.services import fs
@@ -101,3 +103,24 @@ def test_moving_a_folder_into_itself_is_refused(storage):
     result = fs.transfer(["/data/Documents"], "/data/Documents", move=True)
     assert result["failed"]
     assert "into itself" in result["failed"][0]["error"]
+
+
+def test_link_out_of_the_volume_tells_nothing_about_its_target(storage):
+    root, outside = storage
+    secret = outside / "secret.txt"
+    os.utime(secret, (1_000_000_000, 1_000_000_000))
+    (root / "data" / "leak.txt").symlink_to(secret)
+    (root / "data" / "escape").symlink_to(outside)
+    listed = {e["name"]: e for e in fs.listdir("/data")["entries"]}
+    for name in ("leak.txt", "escape"):
+        assert listed[name]["type"] == "symlink"
+        assert listed[name]["is_symlink"] and not listed[name]["is_dir"]
+        assert listed[name]["modified"] != 1_000_000_000
+    assert listed["leak.txt"]["size"] != secret.stat().st_size
+
+
+def test_link_inside_the_volume_still_shows_its_target(storage):
+    root, _ = storage
+    (root / "data" / "inside").symlink_to(root / "data" / "Documents")
+    listed = {e["name"]: e for e in fs.listdir("/data")["entries"]}
+    assert listed["inside"]["type"] == "directory" and listed["inside"]["is_symlink"]

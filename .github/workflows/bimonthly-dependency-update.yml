@@ -25,6 +25,8 @@ jobs:
       has_updates: ${{ steps.summarize.outputs.has_updates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
@@ -90,6 +92,8 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
@@ -103,11 +107,13 @@ jobs:
       - name: Bump backend/requirements.txt
         run: python3 scripts/apply_pip_updates.py
 
-      - name: Bump frontend dependencies (npm-check-updates)
+      - name: Bump frontend dependencies
         run: |
+          # The versions that were listed for approval, not whatever is newest by now.
+          python3 scripts/apply_npm_updates.py
           cd frontend
-          npx --yes npm-check-updates -u
-          npm install
+          # Install scripts of brand-new versions must not run in a job that may write to the repo.
+          npm install --package-lock-only --ignore-scripts
 
       - name: Bump Dockerfile base images
         run: python3 scripts/apply_docker_update.py
@@ -128,6 +134,7 @@ jobs:
           # The downloaded report files are inputs to the steps above, not
           # part of the update; without this `git add -A` commits them.
           rm -f pip-outdated.json npm-outdated.json docker-outdated.json summary.md
+          rm -rf scripts/__pycache__
           git add -A
 
           if git diff --cached --quiet; then
@@ -136,6 +143,7 @@ jobs:
           fi
 
           git commit -m "Bimonthly dependency update ($(date +%Y-%m-%d))"
+          gh auth setup-git
           git push -u origin "$BRANCH"
 
           # Pushes made with the workflow's own GITHUB_TOKEN do NOT trigger

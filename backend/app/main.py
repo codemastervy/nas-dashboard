@@ -12,13 +12,13 @@ import os
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth
+from . import apidocs, auth
 from .config import (ADMIN_PASSWORD, AUTH_ENABLED, DATA_DIR, HOST_PROC,
                      SMB_SHARES_DIR, STORAGE_ROOT)
+from .guard import Guard
 from .routes import apps as apps_routes
 from .routes import auth_routes, files, shares, system, users
 from .services import hostproc, samba, sampler, smbusers, trash
@@ -153,6 +153,10 @@ _SPA_CSP = "; ".join([
 ])
 
 
+# Added before security_headers, so that its refusals carry the headers too.
+app.add_middleware(Guard)
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -163,10 +167,9 @@ async def security_headers(request: Request, call_next):
     headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     headers.setdefault("Permissions-Policy",
                        "camera=(), microphone=(), geolocation=()")
-    # The interactive API docs load their own assets from a CDN; everything
-    # else gets the strict policy unless the route set a stricter one itself.
-    if not request.url.path.startswith(("/api/docs", "/api/openapi.json")):
-        headers.setdefault("Content-Security-Policy", _SPA_CSP)
+    # Everything gets the strict policy unless the route set its own, as the
+    # API docs do.
+    headers.setdefault("Content-Security-Policy", _SPA_CSP)
     if request.url.path.startswith("/api/"):
         headers.setdefault("Cache-Control", "no-store")
     return response
@@ -181,8 +184,7 @@ async def openapi() -> dict:
 @app.get("/api/docs", include_in_schema=False,
          dependencies=[Depends(auth.require_auth)])
 async def docs():
-    return get_swagger_ui_html(openapi_url="/api/openapi.json",
-                               title="nas-dashboard API")
+    return apidocs.page(app.title)
 
 
 @app.get("/api/health")

@@ -19,6 +19,11 @@ log = logging.getLogger(__name__)
 _lock = threading.RLock()
 
 
+def _private(path: str, flags: int) -> int:
+    """Create the file readable by the service user only, from the start."""
+    return os.open(path, flags, 0o600)
+
+
 class JsonStore:
     def __init__(self, filename: str, default: Any):
         self.path = DATA_DIR / filename
@@ -46,7 +51,7 @@ class JsonStore:
         with _lock:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            with open(tmp, "w") as fh:
+            with open(tmp, "w", opener=_private) as fh:
                 json.dump(data, fh, indent=2, sort_keys=True)
                 fh.flush()
                 os.fsync(fh.fileno())

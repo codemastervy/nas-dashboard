@@ -165,9 +165,19 @@ def _kind(entry_stat: os.stat_result) -> str:
     return "special"
 
 
+def _stays_in_volume(path: Path, virtual: str) -> bool:
+    """Does this link end inside the volume it is listed in?"""
+    try:
+        root = (STORAGE_ROOT / PurePosixPath(virtual).parts[1]).resolve()
+        return path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError, IndexError):
+        return False
+
+
 def describe(path: Path, virtual_parent: str, name: Optional[str] = None
              ) -> Optional[dict[str, Any]]:
     name = name or path.name
+    virtual = str(PurePosixPath(virtual_parent) / name)
     try:
         # lstat first: we want to know a symlink is a symlink, and we must not
         # follow a dangling one.
@@ -176,8 +186,11 @@ def describe(path: Path, virtual_parent: str, name: Optional[str] = None
         target_stat = path.stat() if is_link else link_stat
     except OSError:
         return None
+    if is_link and not _stays_in_volume(path, virtual):
+        # It can't be opened (see resolve), so don't tell its size, date or
+        # permissions either: describe the link itself.
+        target_stat = link_stat
 
-    virtual = str(PurePosixPath(virtual_parent) / name)
     kind = _kind(target_stat)
     return {
         "name": name,
